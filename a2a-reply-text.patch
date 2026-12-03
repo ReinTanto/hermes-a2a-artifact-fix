@@ -1,0 +1,90 @@
+diff --git a/plugins/platforms/a2a/tools.py b/plugins/platforms/a2a/tools.py
+index 26b0d769ef..a222df3a4f 100644
+--- a/plugins/platforms/a2a/tools.py
++++ b/plugins/platforms/a2a/tools.py
+@@ -137,8 +137,17 @@ def _reply_text_from_result(result: Any) -> str:
+     result = protocol.unwrap_send_message_response(result)
+     if not isinstance(result, dict):
+         return str(result)
+-    # Artifacts first (final output), then status message (interim/clarify), else bare Message.
+-    for artifact in result.get("artifacts", []) or []:
++    artifacts = result.get("artifacts", []) or []
++    # Prefer artifacts carrying a text part (the final answer) over data-only
++    # sideband artifacts (e.g. trace events) whose parts render as JSON.
++    for artifact in artifacts:
++        if isinstance(artifact, dict) and any(
++            isinstance(p, dict) and isinstance(p.get("text"), str) and p.get("text").strip()
++            for p in artifact.get("parts", []) or []
++        ):
++            return protocol.extract_text(artifact)
++    # Fallback: first artifact with any extractable text (data parts render as JSON).
++    for artifact in artifacts:
+         txt = protocol.extract_text(artifact)
+         if txt:
+             return txt
+diff --git a/tests/plugins/test_a2a_plugin.py b/tests/plugins/test_a2a_plugin.py
+index 61dee2bc7f..f880aa773d 100644
+--- a/tests/plugins/test_a2a_plugin.py
++++ b/tests/plugins/test_a2a_plugin.py
+@@ -602,6 +602,61 @@ class TestClientTools:
+         assert tools._rpc_url("http://base:3/", None) == "http://base:3"
+ 
+ 
++class TestReplyTextFromResult:
++    """_reply_text_from_result must surface the final answer, not sideband data."""
++
++    def test_text_artifact_wins_over_leading_data_artifact(self):
++        """Regression: a2a-opencode emits [trace.lifecycle (data), response (text),
++        trace.lifecycle (data)]; the reply must be the text, not the trace JSON."""
++        result = {
++            "artifacts": [
++                {"artifactId": "a1", "name": "trace.lifecycle",
++                 "parts": [{"kind": "data", "data": {"state": "started", "backend": "opencode"},
++                          "metadata": {"mimeType": "application/json"}}]},
++                {"artifactId": "a2", "name": "response",
++                 "parts": [{"kind": "text", "text": "A2A OK"}]},
++                {"artifactId": "a3", "name": "trace.lifecycle",
++                 "parts": [{"kind": "data", "data": {"state": "finished"},
++                          "metadata": {"mimeType": "application/json"}}]},
++            ],
++        }
++        assert tools._reply_text_from_result(result) == "A2A OK"
++
++    def test_data_only_artifact_falls_back_to_json_render(self):
++        result = {
++            "artifacts": [
++                {"artifactId": "a1",
++                 "parts": [{"kind": "data", "data": {"answer": 42},
++                          "metadata": {"mimeType": "application/json"}}]},
++            ],
++        }
++        out = tools._reply_text_from_result(result)
++        assert "42" in out and "application/json" in out
++
++    def test_status_message_when_no_artifacts(self):
++        result = {"status": {"state": "input-required",
++                            "message": {"parts": [{"text": "Which repo?"}]}}}
++        assert "Which repo?" in tools._reply_text_from_result(result)
++
++    def test_v10_text_part_shape(self):
++        result = {
++            "artifacts": [
++                {"artifactId": "a1",
++                 "parts": [{"text": "the answer", "mediaType": "text/plain"}]},
++            ],
++        }
++        assert tools._reply_text_from_result(result) == "the answer"
++
++    def test_wrapped_task_unwrapped(self):
++        result = {"task": {
++            "artifacts": [
++                {"artifactId": "a1", "parts": [{"kind": "data", "data": {"state": "started"}}]},
++                {"artifactId": "a2", "parts": [{"kind": "text", "text": "final"}]},
++            ],
++        }}
++        assert tools._reply_text_from_result(result) == "final"
++
++
+ 
+ class TestRegistryDispatchConvention:
+     """Tools must accept the args-as-dict positional that registry.dispatch
